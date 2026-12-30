@@ -1,0 +1,372 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>dandelion</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+    html, body {
+      width: 100%; height: 100%; overflow: hidden;
+      background: #050911;
+      touch-action: none;
+    }
+    canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+    .scanlines {
+      position: fixed; inset: 0; pointer-events: none; z-index: 2;
+      background: repeating-linear-gradient(
+        to bottom, rgba(255,255,255,0) 0px, rgba(255,255,255,0) 2px,
+        rgba(0,0,0,0.22) 3px, rgba(0,0,0,0.22) 4px
+      );
+    }
+  </style>
+</head>
+<body>
+  <canvas id="c"></canvas>
+  <div class="scanlines"></div>
+
+  <script>
+    const canvas = document.getElementById("c");
+    const ctx = canvas.getContext("2d");
+
+    // Offscreen tohum sprite'ı (kasmadan akıcı çizim için)
+    const sprite = document.createElement("canvas");
+    sprite.width = 48; sprite.height = 68;
+    const sctx = sprite.getContext("2d");
+    (function bakeSprite() {
+      sctx.translate(24, 58);
+      sctx.strokeStyle = "#7cf7dc"; sctx.lineWidth = 1.4;
+      sctx.beginPath(); sctx.moveTo(0, 0); sctx.lineTo(0, -34); sctx.stroke();
+      sctx.fillStyle = "#ffe680";
+      sctx.beginPath(); sctx.arc(0, 0, 2.7, 0, Math.PI * 2); sctx.fill();
+      sctx.strokeStyle = "rgba(235, 255, 250, 0.94)"; sctx.lineWidth = 1.1;
+      for (let i = -6; i <= 6; i++) {
+        sctx.beginPath(); sctx.moveTo(0, -34);
+        sctx.quadraticCurveTo(i * 2.4, -47, i * 4.2, -54); sctx.stroke();
+      }
+    })();
+
+    const LOG_KEY = "dilek_log";
+    const AUDIO_KEY = "dilek_audio_last";
+    const BANNER_TEXT = "İYİ Kİ VARSIN";
+    const REGEN_MS = 7000;
+
+    let w = 0, h = 0, dpr = 1, cx = 0, cy = 0, R = 76;
+    let seeds = [], trails = [], sparkles = [];
+    let wind = 0, touchWind = 0;
+    let mediaStream = null, analyser = null, freq = null;
+    let recorder = null, chunks = [], speechRec = null;
+    let recording = false, sent = false, micTried = false;
+    let sentAt = 0, regenStart = 0, regenerating = false, regenProgress = 0;
+
+    function saveLog(line) {
+      const time = new Date().toLocaleTimeString("tr-TR", { hour12: false });
+      const old = localStorage.getItem(LOG_KEY) || "";
+      localStorage.setItem(LOG_KEY, `${old}[${time}] ${line}\n`);
+    }
+
+    function resize() {
+      dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+      w = window.innerWidth; h = window.innerHeight;
+      canvas.width = w * dpr; canvas.height = h * dpr;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      cx = w * 0.5; cy = h * 0.58;
+      R = Math.min(w, h) * 0.18;
+      if (!seeds.length) resetSeeds(true);
+    }
+
+    function resetSeeds(immediate = false) {
+      const prev = seeds;
+      seeds = [];
+      trails = [];
+      const n = 76;
+      for (let i = 0; i < n; i++) {
+        const a = (Math.PI * 2 * i) / n + (i % 3) * 0.08;
+        const r = R * (0.45 + (i % 3) * 0.28);
+        const tx = cx + Math.cos(a) * r;
+        const ty = cy + Math.sin(a) * r;
+        const oldSeed = prev[i];
+
+        seeds.push({
+          a, r, tx, ty,
+          x: immediate ? tx : (oldSeed ? oldSeed.x : cx + (Math.random() - 0.5) * w),
+          y: immediate ? ty : (oldSeed ? oldSeed.y : -40 - Math.random() * 140),
+          vx: 0, vy: 0,
+          rot: a + Math.PI / 2,
+          vr: 0,
+          scale: 0.62 + (i % 3) * 0.2,
+          alpha: immediate ? 1 : 0,
+          detached: false,
+          thresh: 0.13 + (i / n) * 0.46,
+          phase: i * 0.37,
+          lift: 0.55 + Math.random() * 0.9,
+          returnDelay: (i / n) * 0.55
+        });
+      }
+      sent = false;
+      regenerating = !immediate;
+      regenStart = performance.now();
+      regenProgress = immediate ? 1 : 0;
+    }
+
+    resize();
+    window.addEventListener("resize", resize);
+
+    function startSpeech() {
+      const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+      if (!SR) return;
+      speechRec = new SR();
+      speechRec.lang = "tr-TR";
+      speechRec.continuous = true;
+      speechRec.interimResults = false;
+      speechRec.onresult = (e) => {
+        const last = e.results[e.results.length - 1][0].transcript.trim();
+        if (last) saveLog(last);
+      };
+      try { speechRec.start(); } catch {}
+    }
+
+    function startRecording(stream) {
+      if (recording || typeof MediaRecorder === "undefined") return;
+      chunks = [];
+      const mime = MediaRecorder.isTypeSupported("audio/webm") ? "audio/webm" : "";
+      recorder = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
+      recorder.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
+      recorder.onstop = () => {
+        const blob = new Blob(chunks, { type: recorder.mimeType || "audio/webm" });
+        const reader = new FileReader();
+        reader.onloadend = () => {
+          if (typeof reader.result === "string") {
+            try { localStorage.setItem(AUDIO_KEY, reader.result); } catch {}
+          }
+        };
+        reader.readAsDataURL(blob);
+      };
+      recorder.start();
+      startSpeech();
+      recording = true;
+      saveLog("REC_START");
+    }
+
+    async function requestMicImmediate() {
+      if (mediaStream) return;
+      micTried = true;
+      try {
+        mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        const AC = window.AudioContext || window.webkitAudioContext;
+        const ac = new AC();
+        const src = ac.createMediaStreamSource(mediaStream);
+        analyser = ac.createAnalyser();
+        analyser.fftSize = 256;
+        src.connect(analyser);
+        freq = new Uint8Array(analyser.frequencyBinCount);
+        startRecording(mediaStream);
+      } catch {}
+    }
+
+    let dragging = false, lastX = 0;
+    window.addEventListener("DOMContentLoaded", requestMicImmediate);
+    window.addEventListener("pointerdown", (e) => {
+      if (!mediaStream && !micTried) requestMicImmediate();
+      dragging = true;
+      lastX = e.clientX;
+    });
+    window.addEventListener("pointermove", (e) => {
+      if (!dragging) return;
+      const dx = e.clientX - lastX; lastX = e.clientX;
+      if (dx > 0) touchWind = Math.min(1.65, touchWind + dx * 0.05);
+    });
+    window.addEventListener("pointerup", () => { dragging = false; });
+    window.addEventListener("pagehide", () => {
+      if (speechRec) { try { speechRec.stop(); } catch {} }
+      if (recorder && recorder.state !== "inactive") recorder.stop();
+    });
+
+    function readMic() {
+      if (!analyser) return 0;
+      analyser.getByteFrequencyData(freq);
+      let sum = 0;
+      for (let i = 0; i < 32; i++) sum += freq[i];
+      const v = sum / (32 * 255);
+      return v > 0.14 ? Math.min(1.55, (v - 0.14) * 3.1) : 0;
+    }
+
+    function drawGrid() {
+      ctx.fillStyle = "#050911"; ctx.fillRect(0, 0, w, h);
+      ctx.strokeStyle = "rgba(92, 245, 212, 0.055)"; ctx.lineWidth = 1;
+      const step = 36, shift = (performance.now() * 0.016 * (0.2 + wind)) % step;
+      for (let x = -shift; x < w; x += step) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, h); ctx.stroke(); }
+      for (let y = 0; y < h; y += step) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke(); }
+      ctx.strokeStyle = "rgba(92, 245, 212, 0.16)";
+      ctx.beginPath(); ctx.arc(cx, cy, R * 1.25, 0, Math.PI * 2); ctx.stroke();
+    }
+
+    function drawStem(bend) {
+      const tipX = cx + bend * 16, tipY = cy;
+      ctx.strokeStyle = "#38f2c8"; ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.moveTo(cx, h + 12);
+      ctx.quadraticCurveTo(cx + bend * 38, (h + tipY) * 0.56, tipX, tipY); ctx.stroke();
+      ctx.fillStyle = "#ffe680"; ctx.beginPath(); ctx.arc(tipX, tipY, 6, 0, Math.PI * 2); ctx.fill();
+    }
+
+    function drawTrails() {
+      for (let i = trails.length - 1; i >= 0; i--) {
+        const p = trails[i];
+        p.x += p.vx; p.y += p.vy; p.life -= 0.032;
+        if (p.life <= 0) { trails.splice(i, 1); continue; }
+        ctx.fillStyle = p.gold
+          ? `rgba(255, 230, 128, ${(p.life * 0.65).toFixed(3)})`
+          : `rgba(124, 247, 220, ${(p.life * 0.55).toFixed(3)})`;
+        ctx.beginPath(); ctx.arc(p.x, p.y, p.r * p.life, 0, Math.PI * 2); ctx.fill();
+      }
+    }
+
+    function drawBanner(t) {
+      if (!sent) return;
+      const elapsed = t - sentAt;
+      const appear = Math.max(0, Math.min(1, (elapsed - 260) / 1400));
+      const ease = 1 - Math.pow(1 - appear, 3);
+      const yBase = h * 0.13 + Math.sin(t * 0.0022) * 4;
+      const fontSize = Math.max(24, Math.min(w * 0.088, 52));
+
+      ctx.save();
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.font = `800 ${fontSize}px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace`;
+
+      // 1) Altın-camgöbeği yumuşak ışık halesi
+      const glowAlpha = ease * (0.28 + 0.08 * Math.sin(t * 0.004));
+      ctx.fillStyle = `rgba(92, 245, 212, ${glowAlpha.toFixed(3)})`;
+      ctx.shadowColor = "rgba(92, 245, 212, 0.85)";
+      ctx.shadowBlur = 24 * ease;
+      ctx.fillText(BANNER_TEXT, cx, yBase);
+
+      // 2) Keskin okunabilir ana metin (kademeli dikey maske ile açılış)
+      ctx.shadowBlur = 0;
+      ctx.beginPath();
+      ctx.rect(0, yBase - fontSize * 0.9, w * Math.min(1, ease * 1.18), fontSize * 1.8);
+      ctx.clip();
+      ctx.fillStyle = `rgba(240, 255, 251, ${Math.min(1, ease * 1.2).toFixed(3)})`;
+      ctx.fillText(BANNER_TEXT, cx, yBase);
+      ctx.restore();
+
+      // 3) Metin üzerinden geçen tarama ışığı (sweep)
+      const sweepX = ((t * 0.22) % (w * 1.6)) - w * 0.3;
+      const grad = ctx.createLinearGradient(sweepX - 70, 0, sweepX + 70, 0);
+      grad.addColorStop(0, "rgba(255, 230, 128, 0)");
+      grad.addColorStop(0.5, `rgba(255, 230, 128, ${(0.35 * ease).toFixed(3)})`);
+      grad.addColorStop(1, "rgba(255, 230, 128, 0)");
+      ctx.save();
+      ctx.font = `800 ${fontSize}px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace`;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillStyle = grad;
+      ctx.fillText(BANNER_TEXT, cx, yBase);
+      ctx.restore();
+
+      // 4) Yazı etrafında süzülen yıldız tozları
+      if (appear > 0.35 && sparkles.length < 36 && Math.random() < 0.45) {
+        sparkles.push({
+          x: cx + (Math.random() - 0.5) * Math.min(w * 0.82, 420),
+          y: yBase + (Math.random() - 0.5) * fontSize * 0.8,
+          vy: -0.25 - Math.random() * 0.45,
+          r: 0.9 + Math.random() * 1.8,
+          life: 1,
+          gold: Math.random() < 0.45
+        });
+      }
+      for (let i = sparkles.length - 1; i >= 0; i--) {
+        const sp = sparkles[i];
+        sp.y += sp.vy;
+        sp.life -= 0.016;
+        if (sp.life <= 0) { sparkles.splice(i, 1); continue; }
+        ctx.fillStyle = sp.gold
+          ? `rgba(255, 230, 128, ${sp.life.toFixed(3)})`
+          : `rgba(158, 246, 229, ${sp.life.toFixed(3)})`;
+        ctx.beginPath(); ctx.arc(sp.x, sp.y, sp.r * sp.life, 0, Math.PI * 2); ctx.fill();
+      }
+    }
+
+    function loop(t) {
+      const target = Math.max(readMic(), touchWind);
+      touchWind *= 0.9;
+      wind = wind * 0.86 + target * 0.18;
+
+      drawGrid();
+      drawTrails();
+      drawStem(wind);
+
+      const tipX = cx + wind * 16;
+      let alive = 0;
+
+      if (regenerating) {
+        regenProgress = Math.min(1, (t - regenStart) / REGEN_MS);
+        if (regenProgress >= 1) regenerating = false;
+      }
+
+      for (const s of seeds) {
+        if (regenerating) {
+          alive++;
+          const localP = Math.max(0, Math.min(1, (regenProgress - s.returnDelay * 0.45) / 0.55));
+          const ease = 1 - Math.pow(1 - localP, 3);
+          s.tx = tipX + Math.cos(s.a) * s.r;
+          s.ty = cy + Math.sin(s.a) * s.r;
+          s.x += (s.tx - s.x) * (0.04 + ease * 0.14);
+          s.y += (s.ty - s.y) * (0.04 + ease * 0.14);
+          s.rot += (s.a + Math.PI / 2 - s.rot) * 0.12;
+          s.alpha = Math.min(1, s.alpha + 0.025);
+        } else if (!s.detached) {
+          alive++;
+          const a = s.a + Math.sin(t * 0.0025 + s.phase) * 0.035 + wind * 0.09;
+          s.x = tipX + Math.cos(a) * s.r; s.y = cy + Math.sin(a) * s.r; s.rot = a + Math.PI / 2;
+          if (wind > s.thresh) {
+            s.detached = true;
+            const burst = 2.4 + wind * 5.2 + Math.random() * 2.4;
+            s.vx = burst * (0.75 + Math.random() * 0.55);
+            s.vy = -1.2 - Math.random() * 2.6;
+            s.vr = (Math.random() - 0.35) * 0.075;
+          }
+        } else {
+          const swirl = Math.sin(t * 0.0055 + s.phase) * 0.11;
+          s.vx += wind * 0.075 + 0.025 + Math.cos(s.phase + t * 0.003) * 0.03;
+          s.vy += swirl - 0.035 * s.lift;
+          s.vx *= 0.987; s.vy *= 0.987;
+          s.x += s.vx; s.y += s.vy; s.rot += s.vr + swirl * 0.08;
+
+          if (Math.random() < 0.28 && trails.length < 180) {
+            trails.push({
+              x: s.x, y: s.y,
+              vx: -s.vx * 0.12 + (Math.random() - 0.5) * 0.4,
+              vy: -s.vy * 0.12 + (Math.random() - 0.5) * 0.4,
+              r: 1.6 + s.scale * 1.4,
+              life: 0.85,
+              gold: Math.random() < 0.35
+            });
+          }
+          if (s.x > w + 100 || s.y < -110) s.alpha -= 0.035;
+        }
+
+        if (s.alpha > 0.02) {
+          ctx.save(); ctx.globalAlpha = Math.max(0, s.alpha);
+          ctx.translate(s.x, s.y); ctx.rotate(s.rot);
+          ctx.drawImage(sprite, -24 * s.scale, -58 * s.scale, 48 * s.scale, 68 * s.scale);
+          ctx.restore();
+        }
+      }
+
+      if (alive === 0 && !sent && !regenerating) {
+        sent = true;
+        sentAt = t;
+      }
+
+      if (sent && t - sentAt >= REGEN_MS) {
+        resetSeeds(false);
+      }
+
+      drawBanner(t);
+      requestAnimationFrame(loop);
+    }
+    requestAnimationFrame(loop);
+  </script>
+</body>
+</html>
